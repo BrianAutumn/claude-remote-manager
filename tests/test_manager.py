@@ -24,6 +24,14 @@ if [[ "$1" == auth ]]; then
   exit 0
 fi
 echo "$STUB_ACCOUNT $PWD $*" >> "$STUB_DIR/starts.log"
+if [[ -e "$STUB_DIR/ask_trust" ]]; then
+  # Like Claude's folder trust question. The file can name a different folder to ask about.
+  asked=$(cat "$STUB_DIR/ask_trust")
+  echo "Trust ${asked:-$PWD}? [y/N]"
+  read answer
+  [[ "$answer" == y ]] || exit 1
+  echo "${asked:-$PWD}" >> "$STUB_DIR/trusted.log"
+fi
 if [[ -e "$STUB_DIR/fail_next" ]]; then
   rm "$STUB_DIR/fail_next"
   echo "Error: This folder is already served"
@@ -399,3 +407,55 @@ def test_unit_runs_boot_without_taking_tmux_down():
     exec_start = next(l for l in lines if l.startswith("ExecStart="))
     assert '"--config" "/srv/my configs/config.toml" "boot"' in exec_start
     assert str(SCRIPT) in exec_start
+
+
+def write_trust_config(env, auto_trust):
+    """Write one session in directory one, with auto_trust set as given."""
+    env.config.write_text(
+        f'[[session]]\nname = "alpha"\ndirectory = "{env.root / "one"}"\n'
+        f'claude = "claude"\nauto_trust = {auto_trust}\n'
+    )
+
+
+def trusted(env):
+    """Return the folders the stub was told to trust."""
+    log = env.root / "trusted.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def test_auto_trust_answers_the_trust_prompt_for_its_directory(env):
+    """With auto_trust, the prompt for the session's own directory is answered and it connects."""
+    (env.root / "ask_trust").write_text("")
+    write_trust_config(env, "true")
+    result = env.run("sync", "--yes")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "trusting" in result.stdout and "connected" in result.stdout
+    assert trusted(env) == [str(env.root / "one")]
+
+
+def test_trust_prompt_is_left_for_a_person_without_auto_trust(env):
+    """Without auto_trust, the prompt is reported and never answered."""
+    (env.root / "ask_trust").write_text("")
+    write_trust_config(env, "false")
+    result = env.run("sync", "--yes")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "waiting for you to trust" in result.stdout
+    assert trusted(env) == []
+    assert env.sessions() == ["alpha"]
+
+
+def test_auto_trust_never_answers_for_another_directory(env):
+    """auto_trust only answers the question about the session's own directory."""
+    (env.root / "ask_trust").write_text(str(env.root / "two"))
+    write_trust_config(env, "true")
+    result = env.run("sync", "--yes")
+    assert "waiting for you to trust" in result.stdout
+    assert trusted(env) == []
+
+
+def test_auto_trust_must_be_a_boolean(env):
+    """A string such as "yes" is rejected rather than read as true."""
+    write_trust_config(env, '"yes"')
+    result = env.run("validate")
+    assert result.returncode != 0
+    assert "auto_trust must be true or false" in result.stdout

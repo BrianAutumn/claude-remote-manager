@@ -50,6 +50,8 @@ SERVER_RE = re.compile(r"(?:^|[/\s])claude\s+remote-control(?:\s|$)")
 SHELLS = {"zsh", "-zsh", "bash", "-bash", "sh", "fish"}
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 COMMAND_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+# Claude's folder trust question, as the last line on screen.
+TRUST_RE = re.compile(r"^Trust (.+)\? \[y/N\]\s*$")
 
 START_ATTEMPTS = 3
 RETRY_DELAY = 5.0
@@ -70,6 +72,8 @@ class Session:
     name: str
     directory: str
     claude: str
+    # Answer Claude's "Trust <directory>?" prompt with yes. Off unless set in the config.
+    auto_trust: bool = False
 
     @property
     def signature(self) -> str:
@@ -167,9 +171,9 @@ def validate_config(path: Path) -> tuple[list[Session], list[str]]:
 def validate_entry(entry: dict, where: str, problems: list[str]) -> Session | None:
     """Check one [[session]] table, adding to problems, and return it if it's usable."""
     before = len(problems)
-    allowed = {"name", "directory", "claude"}
-    missing = allowed - set(entry)
-    extra = set(entry) - allowed
+    required = {"name", "directory", "claude"}
+    missing = required - set(entry)
+    extra = set(entry) - required - {"auto_trust"}
     if missing:
         problems.append(f"{where}: missing {', '.join(sorted(missing))}")
     if extra:
@@ -195,7 +199,11 @@ def validate_entry(entry: dict, where: str, problems: list[str]) -> Session | No
         else:
             problems.append(f"{where}: directory must be a string")
 
-    return None if len(problems) > before else Session(name, directory, claude)
+    auto_trust = entry.get("auto_trust", False)
+    if not isinstance(auto_trust, bool):
+        problems.append(f"{where}: auto_trust must be true or false")
+
+    return None if len(problems) > before else Session(name, directory, claude, auto_trust)
 
 
 def load_config(path: Path) -> list[Session]:
@@ -418,9 +426,13 @@ def launch(session: Session) -> bool:
         tmux("send-keys", "-t", pane, "-l", session.command)
         tmux("send-keys", "-t", pane, "Enter")
 
-        status = wait_for_server(session.name, pane)
+        status = wait_for_server(session, pane)
         if status == "connected":
             print("  connected")
+            return True
+        if status == "trust":
+            print(f"  waiting for you to trust {session.directory}. Answer it with: "
+                  f"tmux attach -t {session.name}, or set auto_trust = true for this session")
             return True
         if status == "running":
             print("  running, but not connected yet. Check it with: "
@@ -441,18 +453,36 @@ def pane_text(pane: str) -> str:
     return "\n".join(l for l in tmux("capture-pane", "-p", "-t", pane).stdout.splitlines() if l.strip())
 
 
-def wait_for_server(name: str, pane: str) -> str:
-    """Wait for a server to start, returning connected, running or failed."""
+def trust_prompt(text: str) -> str | None:
+    """Return the directory Claude is asking to trust, if that's its current question."""
+    lines = text.splitlines()
+    match = TRUST_RE.match(lines[-1]) if lines else None
+    return match.group(1) if match else None
+
+
+def wait_for_server(session: Session, pane: str) -> str:
+    """Wait for a server to start, returning connected, trust (waiting at the trust
+    prompt), running or failed. With auto_trust, answers the trust prompt once, and
+    only when it names this session's directory."""
     started = time.monotonic()
     seen = False
+    answered = False
     while True:
         time.sleep(0.5)
         elapsed = time.monotonic() - started
-        alive = bool(session_servers(name))
+        alive = bool(session_servers(session.name))
         if alive:
             seen = True
-            if "Connected" in pane_text(pane):
+            text = pane_text(pane)
+            if "Connected" in text:
                 return "connected"
+            asked = trust_prompt(text)
+            if asked is not None and not answered:
+                if not (session.auto_trust and asked == session.directory):
+                    return "trust"
+                print(f"  trusting {asked} (auto_trust)")
+                tmux("send-keys", "-t", pane, "y", "Enter")
+                answered = True
         elif seen or elapsed > NO_PROCESS_TIMEOUT:
             return "failed"
         if elapsed > START_TIMEOUT:

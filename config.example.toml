@@ -5,6 +5,8 @@
 # directory: where the session runs. ~ is expanded.
 # claude:    the command to launch with, which selects the account.
 #            Shell aliases work, such as claude and claudeb.
+# auto_trust: optional, default false. true answers Claude's "Trust <directory>?"
+#            prompt with yes. See README.md before turning it on.
 
 [[session]]
 name = "my-project"
