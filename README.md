@@ -2,7 +2,7 @@
 
 Keeps tmux sessions running `claude remote-control` in line with a config file. To add a remote control session, add it to the config and run `sync`.
 
-Each configured session gets a tmux session of the same name, in its directory, with one remote control server under the configured `claude` command.
+Each configured session gets a tmux session named after it, in its directory, with one remote control server under the configured `claude` command.
 
 ## Setup
 
@@ -25,10 +25,13 @@ The script only uses the standard library, so pipenv is optional: `python3 claud
 
 ```toml
 [[session]]
-name = "my-project"                  # tmux and remote control session name
+name = "my-project"                  # tmux session name
+remote_name = "My project"           # optional: remote control session name, default: name
 directory = "~/Projects/my-project"
 claude = "claude"                    # command to launch with, which selects the account
 ```
+
+`name` is the tmux session name, used with `tmux attach -t`. `remote_name` is the name the session shows in claude.ai and the Claude app; leave it out to use `name`. Changing `remote_name` restarts the session, because remote control only reads its name at start.
 
 `config.toml` is gitignored because it lists your project names. `config.example.toml` is the committed template. Use `--config PATH` to read a different file.
 
@@ -62,7 +65,7 @@ For most folders the answer is saved, so this happens once per folder and accoun
 | `ok` | Running as configured | None |
 | `create` | Session is missing | Creates it and starts remote control |
 | `relaunch` | Remote control has stopped | Starts it again in the same session |
-| `restart` | Directory or `claude` changed, the session wasn't started by this tool, or a pane is busy with another program | Replaces the session |
+| `restart` | Directory, `claude` or `remote_name` changed, the session wasn't started by this tool, or a pane is busy with another program | Replaces the session |
 | `trim` | More than one server in the session | Stops the extras |
 | `remove` | Tmux session isn't in the config | Stops the server and kills the session |
 

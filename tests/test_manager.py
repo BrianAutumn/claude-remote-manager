@@ -436,3 +436,51 @@ def test_config_cannot_turn_on_auto_trust(env):
     result = env.run("validate")
     assert result.returncode != 0
     assert "unknown keys auto_trust" in result.stdout
+
+
+def write_remote_config(env, remote_name=None):
+    """Write session alpha in directory one, with remote_name if given."""
+    line = f"remote_name = {remote_name}\n" if remote_name is not None else ""
+    env.config.write_text(
+        f'[[session]]\nname = "alpha"\ndirectory = "{env.root / "one"}"\nclaude = "claude"\n{line}'
+    )
+
+
+def test_remote_name_is_separate_from_tmux_name(env):
+    """remote_name names the remote control session, while name stays the tmux session."""
+    write_remote_config(env, '"Alpha project"')
+    result = env.run("sync")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert env.sessions() == ["alpha"]
+    assert env.starts() == [f"a {env.root}/one remote-control --name Alpha project"]
+    assert "remote name 'Alpha project'" in env.run("status").stdout
+
+
+def test_changing_remote_name_restarts_session(env):
+    """A new remote name only takes effect once remote control restarts."""
+    write_remote_config(env)
+    env.run("sync")
+    write_remote_config(env, '"Renamed"')
+    assert "remote name changed" in env.run("status").stdout
+    env.run("sync", "--yes")
+    assert env.starts()[-1].endswith("--name Renamed")
+    assert len(env.server_pids("alpha")) == 1
+
+
+def test_remote_name_matching_tmux_name_keeps_existing_sessions(env):
+    """Spelling out the default remote name doesn't restart sessions started without it."""
+    write_remote_config(env)
+    env.run("sync")
+    write_remote_config(env, '"alpha"')
+    assert env.run("status").stdout.startswith("ok")
+    env.run("sync", "--yes")
+    assert len(env.starts()) == 1
+
+
+@pytest.mark.parametrize("value", ['""', '"   "', '"two\\nlines"', "5"])
+def test_invalid_remote_name_is_rejected(env, value):
+    """remote_name must be non-empty text on one line."""
+    write_remote_config(env, value)
+    result = env.run("validate")
+    assert result.returncode != 0
+    assert "remote_name must be non-empty text on one line" in result.stdout

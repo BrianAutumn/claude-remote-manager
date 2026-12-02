@@ -69,19 +69,30 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class Session:
     """One configured session: what should be running, where, and under which account."""
-    name: str
+    name: str  # The tmux session name.
     directory: str
     claude: str
+    remote_name: str = ""  # The remote control session name. Empty means the same as name.
+
+    @property
+    def display_name(self) -> str:
+        """The name remote control shows in claude.ai and the Claude app."""
+        return self.remote_name or self.name
 
     @property
     def signature(self) -> str:
-        """Tag stored on the tmux session to detect later changes to the directory or account."""
-        return f"{self.claude}:{self.directory}"
+        """Tag stored on the tmux session to detect later changes to the directory,
+        account or remote name. A remote name that matches the tmux name adds nothing,
+        so sessions started before remote_name existed still match."""
+        signature = f"{self.claude}:{self.directory}"
+        if self.display_name != self.name:
+            signature += f"|remote_name={self.display_name}"
+        return signature
 
     @property
     def command(self) -> str:
         """Shell command typed into the pane to start remote control."""
-        return f"{self.claude} remote-control --name {shlex.quote(self.name)}"
+        return f"{self.claude} remote-control --name {shlex.quote(self.display_name)}"
 
 
 @dataclass
@@ -169,9 +180,9 @@ def validate_config(path: Path) -> tuple[list[Session], list[str]]:
 def validate_entry(entry: dict, where: str, problems: list[str]) -> Session | None:
     """Check one [[session]] table, adding to problems, and return it if it's usable."""
     before = len(problems)
-    allowed = {"name", "directory", "claude"}
-    missing = allowed - set(entry)
-    extra = set(entry) - allowed
+    required = {"name", "directory", "claude"}
+    missing = required - set(entry)
+    extra = set(entry) - required - {"remote_name"}
     if missing:
         problems.append(f"{where}: missing {', '.join(sorted(missing))}")
     if extra:
@@ -197,7 +208,13 @@ def validate_entry(entry: dict, where: str, problems: list[str]) -> Session | No
         else:
             problems.append(f"{where}: directory must be a string")
 
-    return None if len(problems) > before else Session(name, directory, claude)
+    remote_name = entry.get("remote_name", "")
+    if "remote_name" in entry and not (
+        isinstance(remote_name, str) and remote_name.strip() and remote_name.isprintable()
+    ):
+        problems.append(f"{where}: remote_name must be non-empty text on one line")
+
+    return None if len(problems) > before else Session(name, directory, claude, remote_name)
 
 
 def load_config(path: Path) -> list[Session]:
@@ -326,7 +343,7 @@ def build_plan(sessions: list[Session], live: dict[str, Live]) -> list[Action]:
             actions.append(Action("create", session.name, "not running", session))
         elif current.signature != session.signature:
             reason = ("not started by this tool, so its account is unknown"
-                      if not current.signature else "directory or claude command changed")
+                      if not current.signature else "directory, claude command or remote name changed")
             actions.append(Action("restart", session.name, reason, session, current))
         elif not current.servers:
             if any(p.current_command in SHELLS for p in current.panes):
@@ -336,7 +353,10 @@ def build_plan(sessions: list[Session], live: dict[str, Live]) -> list[Action]:
         elif len(current.servers) > 1:
             actions.append(Action("trim", session.name, f"{len(current.servers)} servers running", session, current))
         else:
-            actions.append(Action("ok", session.name, session.claude, session, current))
+            shown = session.claude
+            if session.display_name != session.name:
+                shown += f", remote name {session.display_name!r}"
+            actions.append(Action("ok", session.name, shown, session, current))
 
     configured = {s.name for s in sessions}
     for name, current in sorted(live.items()):
@@ -545,8 +565,11 @@ def cmd_validate(args) -> int:
         return 1
     print(f"{args.config} is valid, with {len(sessions)} session(s):")
     width = max(len(s.name) for s in sessions)
+    remote_width = max(len(s.display_name) for s in sessions)
+    print(f"  {'tmux':<{width}}  {'remote':<{remote_width}}  {'claude':<8}  directory")
     for session in sessions:
-        print(f"  {session.name:<{width}}  {session.claude:<8}  {session.directory}")
+        print(f"  {session.name:<{width}}  {session.display_name:<{remote_width}}  "
+              f"{session.claude:<8}  {session.directory}")
     return 0
 
 

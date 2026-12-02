@@ -1,7 +1,9 @@
 # Copy to config.toml, which is gitignored, and edit.
 #
-# name:      used for both the tmux session and the remote control session.
+# name:      the tmux session name.
 #            Letters, digits, - and _ only.
+# remote_name: optional. The remote control session name shown in claude.ai
+#            and the Claude app. Defaults to name.
 # directory: where the session runs. ~ is expanded.
 # claude:    the command to launch with, which selects the account.
 #            Shell aliases work, such as claude and claudeb.
