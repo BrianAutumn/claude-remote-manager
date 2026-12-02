@@ -5,7 +5,8 @@ Each configured session gets a tmux session of the same name, in its directory,
 running one remote-control server under the configured claude command. Tmux
 sessions that aren't in the config are shut down by `sync`.
 
-Commands: validate, status, sync, boot, install-agent, uninstall-agent. See README.md.
+Runs on macOS and Linux. Commands: validate, status, sync, boot, install-agent,
+uninstall-agent. See README.md.
 """
 from __future__ import annotations
 
@@ -13,12 +14,14 @@ import argparse
 import json
 import os
 import plistlib
+import pwd
 import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import time
 import tomllib
 import urllib.error
@@ -28,9 +31,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / "config.toml"
+IS_MACOS = sys.platform == "darwin"
+IS_LINUX = sys.platform.startswith("linux")
+
+# macOS: a LaunchAgent that runs boot at login.
 AGENT_LABEL = "com.claude-remote-manager.boot"
 AGENT_PATH = Path.home() / "Library/LaunchAgents" / f"{AGENT_LABEL}.plist"
 LOG_PATH = Path.home() / "Library/Logs/claude-remote-manager.log"
+
+# Linux: a systemd user service that runs boot when the user manager starts,
+# which is at power-on once lingering is enabled.
+UNIT_NAME = "claude-remote-manager.service"
+UNIT_PATH = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+             / "systemd/user" / UNIT_NAME)
 
 SIGNATURE_OPTION = "@crm_signature"
 SERVER_RE = re.compile(r"(?:^|[/\s])claude\s+remote-control(?:\s|$)")
@@ -193,11 +206,20 @@ def load_config(path: Path) -> list[Session]:
     return sessions
 
 
+def user_shell() -> str:
+    """Return the user's shell: $SHELL, else the login shell from the user database."""
+    if os.environ.get("SHELL"):
+        return os.environ["SHELL"]
+    try:
+        return pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
+    except KeyError:
+        return "/bin/sh"
+
+
 def interactive_shell(command: str) -> subprocess.CompletedProcess:
     """Run a command in an interactive shell, where aliases such as claudeb are defined."""
-    shell = os.environ.get("SHELL", "/bin/zsh")
     return subprocess.run(
-        [shell, "-ic", command],
+        [user_shell(), "-ic", command],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
     )
 
@@ -538,7 +560,7 @@ def cmd_sync(args) -> int:
 
 
 def cmd_boot(args) -> int:
-    """Login path: only starts what's missing, and never stops anything."""
+    """Startup path: only starts what's missing, and never stops anything."""
     print(time.strftime("%F %T"), "boot")
     wait_for_network()
     actions = build_plan(load_config(args.config), live_sessions())
@@ -571,20 +593,46 @@ def wait_for_network() -> None:
     print("Network not reachable after waiting, trying anyway.")
 
 
+def boot_command(config: Path) -> list[str]:
+    """The command line the boot agent or service runs."""
+    return [sys.executable, str(ROOT / "claude_remote_manager.py"), "--config", str(config), "boot"]
+
+
 def cmd_install_agent(args) -> int:
-    """Write the LaunchAgent that runs boot at every login."""
+    """Install whatever runs boot automatically on this platform."""
     config = args.config.resolve()
     load_config(config)
+    if IS_MACOS:
+        return install_launch_agent(config)
+    if IS_LINUX:
+        return install_systemd_unit(config)
+    print(f"install-agent doesn't support {sys.platform}", file=sys.stderr)
+    return 2
+
+
+def cmd_uninstall_agent(args) -> int:
+    """Remove whatever runs boot automatically on this platform."""
+    if IS_MACOS:
+        return uninstall_launch_agent()
+    if IS_LINUX:
+        return uninstall_systemd_unit()
+    print(f"uninstall-agent doesn't support {sys.platform}", file=sys.stderr)
+    return 2
+
+
+# --- macOS LaunchAgent ------------------------------------------------------
+
+def install_launch_agent(config: Path) -> int:
+    """Write the LaunchAgent that runs boot at every login."""
     home = str(Path.home())
     plist = {
         "Label": AGENT_LABEL,
-        "ProgramArguments": [sys.executable, str(ROOT / "claude_remote_manager.py"),
-                             "--config", str(config), "boot"],
+        "ProgramArguments": boot_command(config),
         "RunAtLoad": True,
         "WorkingDirectory": home,
         "EnvironmentVariables": {
             "PATH": f"/opt/homebrew/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "SHELL": os.environ.get("SHELL", "/bin/zsh"),
+            "SHELL": user_shell(),
             "LANG": os.environ.get("LANG", "en_US.UTF-8"),
         },
         "StandardOutPath": str(LOG_PATH),
@@ -597,11 +645,109 @@ def cmd_install_agent(args) -> int:
     return 0
 
 
-def cmd_uninstall_agent(args) -> int:
+def uninstall_launch_agent() -> int:
     """Unload and delete the LaunchAgent."""
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{AGENT_LABEL}"], capture_output=True)
     AGENT_PATH.unlink(missing_ok=True)
     print(f"Removed {AGENT_PATH}")
+    return 0
+
+
+# --- Linux systemd user service ---------------------------------------------
+
+def systemd_quote(value: str) -> str:
+    """Quote one word for a unit file: escape specifiers, backslashes and quotes."""
+    value = value.replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{value}"'
+
+
+def unit_text(config: Path) -> str:
+    """Return the systemd user unit that runs boot."""
+    home = str(Path.home())
+    env = {
+        "PATH": f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
+        "SHELL": user_shell(),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+    }
+    environment = "\n".join(f"Environment={systemd_quote(f'{k}={v}')}" for k, v in env.items())
+    return textwrap.dedent("""\
+        # Written by claude-remote-manager install-agent. Edit config.toml, not this file.
+        [Unit]
+        Description=Start claude remote-control tmux sessions (claude-remote-manager boot)
+
+        [Service]
+        # boot waits for the network, then starts what's missing. It never stops anything.
+        Type=oneshot
+        # Stay active after boot exits, and on stop or restart kill only boot itself,
+        # so the tmux server it started keeps running either way.
+        RemainAfterExit=yes
+        KillMode=process
+        WorkingDirectory={home}
+        {environment}
+        ExecStart={exec_start}
+        # Network wait (up to 5 minutes) plus the session starts.
+        TimeoutStartSec=15min
+
+        [Install]
+        WantedBy=default.target
+        """).format(
+            home=home.replace("%", "%%"),  # Takes the rest of the line, and no quotes.
+            environment=environment,
+            exec_start=" ".join(systemd_quote(arg) for arg in boot_command(config)),
+        )
+
+
+def systemctl(*args: str) -> subprocess.CompletedProcess:
+    """Run systemctl against the user manager, without raising on failure."""
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def ensure_linger() -> None:
+    """Enable lingering so the user manager, and so boot, starts at power-on, not at login."""
+    user = pwd.getpwuid(os.getuid()).pw_name
+    shown = subprocess.run(["loginctl", "show-user", user, "--property=Linger", "--value"],
+                           capture_output=True, text=True)
+    if shown.stdout.strip() == "yes":
+        print("Lingering is already on, so sessions start at power-on without a login.")
+        return
+    enabled = subprocess.run(["loginctl", "enable-linger", user], capture_output=True, text=True)
+    if enabled.returncode == 0:
+        print("Turned on lingering, so sessions start at power-on without a login.")
+    else:
+        print("Could not turn on lingering, so sessions will only start when you log in.\n"
+              f"  To start them at power-on, run: sudo loginctl enable-linger {user}\n"
+              f"  ({enabled.stderr.strip()})")
+
+
+def install_systemd_unit(config: Path) -> int:
+    """Write and enable the systemd user service that runs boot, and enable lingering."""
+    if not shutil.which("systemctl"):
+        print("systemctl not found: install-agent needs systemd", file=sys.stderr)
+        return 2
+    UNIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    UNIT_PATH.write_text(unit_text(config))
+    for step in (("daemon-reload",), ("enable", UNIT_NAME)):
+        result = systemctl(*step)
+        if result.returncode != 0:
+            print(f"systemctl --user {' '.join(step)} failed: {result.stderr.strip()}", file=sys.stderr)
+            return 1
+    print(f"Wrote and enabled {UNIT_PATH}. It runs at every boot.")
+    if shutil.which("loginctl"):
+        ensure_linger()
+    print(f"Log: journalctl --user -u {UNIT_NAME.removesuffix('.service')}")
+    return 0
+
+
+def uninstall_systemd_unit() -> int:
+    """Disable and delete the systemd user service, leaving running sessions alone."""
+    if shutil.which("systemctl"):
+        # Disable without stopping: stopping is harmless with KillMode=process,
+        # but a unit installed by an older version could take tmux down with it.
+        systemctl("disable", UNIT_NAME)
+    UNIT_PATH.unlink(missing_ok=True)
+    if shutil.which("systemctl"):
+        systemctl("daemon-reload")
+    print(f"Removed {UNIT_PATH}. Running sessions were left alone, and lingering is unchanged.")
     return 0
 
 
@@ -618,8 +764,9 @@ def main() -> int:
     sync.add_argument("--yes", action="store_true", help="don't ask before interrupting sessions")
     sync.set_defaults(func=cmd_sync)
     commands.add_parser("boot", help="wait for network, then start what's missing").set_defaults(func=cmd_boot)
-    commands.add_parser("install-agent", help="run boot at every login").set_defaults(func=cmd_install_agent)
-    commands.add_parser("uninstall-agent", help="remove the login agent").set_defaults(func=cmd_uninstall_agent)
+    commands.add_parser("install-agent", help="run boot automatically (macOS: at login, Linux: at boot)"
+                        ).set_defaults(func=cmd_install_agent)
+    commands.add_parser("uninstall-agent", help="stop running boot automatically").set_defaults(func=cmd_uninstall_agent)
 
     args = parser.parse_args()
     if not shutil.which("tmux"):

@@ -11,8 +11,10 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parent.parent / "claude_remote_manager.py"
+# zsh on macOS, where it is the default. bash elsewhere, such as Linux without zsh.
+SHELL = shutil.which("zsh") or shutil.which("bash")
 
-REAL_STUB = """#!/bin/zsh
+REAL_STUB = """#!SHELL_PATH
 if [[ "$1" == auth ]]; then
   if [[ -e "$STUB_DIR/logged_out_$STUB_ACCOUNT" ]]; then
     echo '{"loggedIn": false}'
@@ -32,7 +34,7 @@ trap 'kill $child 2>/dev/null; exit 0' TERM
 sleep 1000 &
 child=$!
 wait $child
-"""
+""".replace("SHELL_PATH", SHELL)
 
 
 class Env:
@@ -45,7 +47,8 @@ class Env:
         self.config = root / "config.toml"
         (self.bin / "real").mkdir(parents=True)
         self.home.mkdir()
-        (self.home / ".zshrc").write_text("")
+        for rc in (".zshrc", ".bashrc"):
+            (self.home / rc).write_text("")
         for sub in ("one", "two"):
             (root / sub).mkdir()
 
@@ -53,13 +56,13 @@ class Env:
         for command, account in (("claude", "a"), ("claudeb", "b")):
             self._executable(
                 self.bin / command,
-                f'#!/bin/zsh\nSTUB_ACCOUNT={account} exec "{self.bin}/real/claude" "$@"\n',
+                f'#!{SHELL}\nSTUB_ACCOUNT={account} exec "{self.bin}/real/claude" "$@"\n',
             )
 
         self.env = {
             "HOME": str(self.home),
             "USER": os.environ.get("USER", "test"),
-            "SHELL": "/bin/zsh",
+            "SHELL": SHELL,
             "TERM": "xterm-256color",
             "LANG": "en_US.UTF-8",
             "PATH": f"{self.bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -365,3 +368,34 @@ def test_validate_warns_when_commands_share_an_account(env):
     result = env.run("validate")
     assert result.returncode == 0
     assert "Warning: claude and claudeb use the same account" in result.stdout
+
+
+def load_module():
+    """Import the manager script as a module, for testing its pure functions."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("claude_remote_manager", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up here.
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_systemd_quote_escapes_specifiers_and_quotes():
+    """Paths with %, quotes or backslashes reach systemd unchanged."""
+    quote = load_module().systemd_quote
+    assert quote("/home/me/My Projects") == '"/home/me/My Projects"'
+    assert quote("50%") == '"50%%"'
+    assert quote('a"b\\c') == '"a\\"b\\\\c"'
+
+
+def test_unit_runs_boot_without_taking_tmux_down():
+    """The unit runs boot once at startup and never kills the tmux server it starts."""
+    text = load_module().unit_text(Path("/srv/my configs/config.toml"))
+    lines = text.splitlines()
+    assert "Type=oneshot" in lines
+    assert "RemainAfterExit=yes" in lines
+    assert "KillMode=process" in lines
+    assert "WantedBy=default.target" in lines
+    exec_start = next(l for l in lines if l.startswith("ExecStart="))
+    assert '"--config" "/srv/my configs/config.toml" "boot"' in exec_start
+    assert str(SCRIPT) in exec_start

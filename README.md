@@ -6,7 +6,9 @@ Each configured session gets a tmux session of the same name, in its directory, 
 
 ## Setup
 
-Requires macOS, tmux and [pipenv](https://pipenv.pypa.io).
+Requires macOS or Linux, tmux, and Python 3.11 or later. On Linux, `install-agent` also needs systemd.
+
+With [pipenv](https://pipenv.pypa.io):
 
 ```sh
 pipenv install --dev
@@ -14,8 +16,10 @@ cp config.example.toml config.toml   # then edit it
 pipenv run crm validate              # check the config
 pipenv run crm sync --dry-run        # review the plan
 pipenv run crm sync
-pipenv run crm install-agent         # start sessions at every login
+pipenv run crm install-agent         # start sessions automatically
 ```
+
+The script only uses the standard library, so pipenv is optional: `python3 claude_remote_manager.py <command>` does the same as `pipenv run crm <command>`. The Pipfile pins Python 3.15; use the script directly if your system Python is older.
 
 ## Configuration
 
@@ -42,8 +46,8 @@ A directory can appear twice only with different `claude` commands. Claude keeps
 | `pipenv run crm sync --dry-run` | Shows what `sync` would do |
 | `pipenv run crm sync --yes` | Applies the config without asking |
 | `pipenv run crm boot` | Waits for the network, then starts what's missing and stops nothing |
-| `pipenv run crm install-agent` | Runs `boot` at every login |
-| `pipenv run crm uninstall-agent` | Removes the login agent |
+| `pipenv run crm install-agent` | Runs `boot` automatically: at login on macOS, at power-on on Linux |
+| `pipenv run crm uninstall-agent` | Stops running `boot` automatically, leaving running sessions alone |
 
 ## What `sync` does
 
@@ -68,11 +72,23 @@ Remote control is started without `--continue`, which would switch it to single-
 
 ## Starting at boot
 
-The login agent runs when you log in, not when the Mac powers on. For sessions to return unattended, enable automatic login in System Settings > Users & Groups. This also means anyone with physical access to the machine gets a logged-in session, and it isn't available with FileVault on.
+### macOS
 
-The agent is tied to the pipenv environment it was installed from. Run `install-agent` again if you recreate that environment.
+`install-agent` writes a LaunchAgent, which runs when you log in, not when the Mac powers on. For sessions to return unattended, enable automatic login in System Settings > Users & Groups. This also means anyone with physical access to the machine gets a logged-in session, and it isn't available with FileVault on.
+
+The agent is tied to the Python it was installed from. Run `install-agent` again if you recreate the pipenv environment.
 
 The log is at `~/Library/Logs/claude-remote-manager.log`.
+
+### Linux
+
+`install-agent` writes and enables a systemd user service, `~/.config/systemd/user/claude-remote-manager.service`, and turns on lingering for your user (`loginctl enable-linger`). Lingering starts your user services at power-on, so sessions come back without anyone logging in. If your system doesn't let you turn it on yourself, `install-agent` prints the `sudo` command to run.
+
+The service runs `boot` once and stays active. It uses `KillMode=process`, so stopping or restarting the service never takes down the tmux server it started. Make changes with `sync`, not `systemctl`. `uninstall-agent` disables and deletes the service without stopping sessions, and leaves lingering on.
+
+The service is tied to the Python and config path it was installed from. Run `install-agent` again if either moves.
+
+The log is in the journal: `journalctl --user -u claude-remote-manager`.
 
 ## Tests
 
@@ -80,4 +96,4 @@ The log is at `~/Library/Logs/claude-remote-manager.log`.
 pipenv run test
 ```
 
-The tests use a private tmux server and stub `claude` commands, so they don't touch real sessions.
+The tests use a private tmux server and stub `claude` commands, so they don't touch real sessions. The stubs run under zsh where it's installed, and bash otherwise.
