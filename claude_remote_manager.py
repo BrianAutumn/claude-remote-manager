@@ -72,8 +72,6 @@ class Session:
     name: str
     directory: str
     claude: str
-    # Answer Claude's "Trust <directory>?" prompt with yes. Off unless set in the config.
-    auto_trust: bool = False
 
     @property
     def signature(self) -> str:
@@ -171,9 +169,9 @@ def validate_config(path: Path) -> tuple[list[Session], list[str]]:
 def validate_entry(entry: dict, where: str, problems: list[str]) -> Session | None:
     """Check one [[session]] table, adding to problems, and return it if it's usable."""
     before = len(problems)
-    required = {"name", "directory", "claude"}
-    missing = required - set(entry)
-    extra = set(entry) - required - {"auto_trust"}
+    allowed = {"name", "directory", "claude"}
+    missing = allowed - set(entry)
+    extra = set(entry) - allowed
     if missing:
         problems.append(f"{where}: missing {', '.join(sorted(missing))}")
     if extra:
@@ -199,11 +197,7 @@ def validate_entry(entry: dict, where: str, problems: list[str]) -> Session | No
         else:
             problems.append(f"{where}: directory must be a string")
 
-    auto_trust = entry.get("auto_trust", False)
-    if not isinstance(auto_trust, bool):
-        problems.append(f"{where}: auto_trust must be true or false")
-
-    return None if len(problems) > before else Session(name, directory, claude, auto_trust)
+    return None if len(problems) > before else Session(name, directory, claude)
 
 
 def load_config(path: Path) -> list[Session]:
@@ -431,8 +425,8 @@ def launch(session: Session) -> bool:
             print("  connected")
             return True
         if status == "trust":
-            print(f"  waiting for you to trust {session.directory}. Answer it with: "
-                  f"tmux attach -t {session.name}, or set auto_trust = true for this session")
+            print(f"  waiting for a person to trust {session.directory}. Answer it with: "
+                  f"tmux attach -t {session.name}")
             return True
         if status == "running":
             print("  running, but not connected yet. Check it with: "
@@ -461,12 +455,10 @@ def trust_prompt(text: str) -> str | None:
 
 
 def wait_for_server(session: Session, pane: str) -> str:
-    """Wait for a server to start, returning connected, trust (waiting at the trust
-    prompt), running or failed. With auto_trust, answers the trust prompt once, and
-    only when it names this session's directory."""
+    """Wait for a server to start, returning connected, trust (waiting for a person
+    to answer the folder trust prompt, which this tool never answers), running or failed."""
     started = time.monotonic()
     seen = False
-    answered = False
     while True:
         time.sleep(0.5)
         elapsed = time.monotonic() - started
@@ -476,13 +468,8 @@ def wait_for_server(session: Session, pane: str) -> str:
             text = pane_text(pane)
             if "Connected" in text:
                 return "connected"
-            asked = trust_prompt(text)
-            if asked is not None and not answered:
-                if not (session.auto_trust and asked == session.directory):
-                    return "trust"
-                print(f"  trusting {asked} (auto_trust)")
-                tmux("send-keys", "-t", pane, "y", "Enter")
-                answered = True
+            if trust_prompt(text) is not None:
+                return "trust"
         elif seen or elapsed > NO_PROCESS_TIMEOUT:
             return "failed"
         if elapsed > START_TIMEOUT:

@@ -28,7 +28,6 @@ The script only uses the standard library, so pipenv is optional: `python3 claud
 name = "my-project"                  # tmux and remote control session name
 directory = "~/Projects/my-project"
 claude = "claude"                    # command to launch with, which selects the account
-auto_trust = false                   # optional: answer Claude's folder trust prompt with yes
 ```
 
 `config.toml` is gitignored because it lists your project names. `config.example.toml` is the committed template. Use `--config PATH` to read a different file.
@@ -39,9 +38,9 @@ A directory can appear twice only with different `claude` commands. Claude keeps
 
 ### Folder trust prompt
 
-The first time remote control runs in a folder, Claude asks `Trust <folder>? [y/N]` and waits. Most folders remember the answer, but your home directory never does, so a session there asks again at every start, including after a reboot. Until someone answers, the session runs but doesn't connect, and `sync` and `boot` report it as waiting.
+The first time remote control runs in a folder, Claude asks `Trust <folder>? [y/N]` and waits. This tool never answers it: trusting a folder is a decision for a person. Until someone answers, the session runs but doesn't connect, and `sync` and `boot` report it as waiting, with the `tmux attach` command to answer it.
 
-`auto_trust = true` makes this tool answer yes for that session. It only answers the question naming the session's own directory, once per start; any other prompt is left for a person. The prompt is a safety check: sessions started in a trusted folder can read, edit and run anything there, and the folder's project settings apply to them. Only turn it on for folders whose contents you control.
+For most folders the answer is saved, so this happens once per folder and account. Your home directory's answer is never saved, so a session there waits for a person at every start, including after a reboot.
 
 ## Commands
 
